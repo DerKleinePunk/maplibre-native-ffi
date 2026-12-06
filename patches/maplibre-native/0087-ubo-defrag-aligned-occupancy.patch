@@ -1,0 +1,60 @@
+Counts the aligned size of each allocation in the shared uniform buffer pool
+(gl::BufferAllocator) and limits a defragmentation pass to the buffers that were
+in flight when it started.
+
+The occupancy of a page was counted with the unaligned size, but each
+allocation takes the aligned size from the page. With small uniform blocks and
+a large alignment (GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT is 256 on the Raspberry
+Pi 4, V3D) a full 8 KiB page looks about 6 % occupied, below
+FragmentedOccupancyLevel. defragment() then moves the refs of full pages into
+fresh pages, and since the pages it fills are appended to inFlightBuffers it
+visits them again in the same pass. The pass moves the same refs back and forth
+until all free pages are used up, and every pass adds one page. On a Raspberry
+Pi 4 this created about 11,000 buffer objects every five frames while the map
+was standing still and grew the process by about 300 MB per hour.
+
+With the fix the number of buffer objects stays below 1,800 during a 54 minute
+drive, and the resident memory of the app stays flat.
+Upstream: not proposed
+
+diff --git a/src/mln/gl/buffer_allocator.cpp b/src/mln/gl/buffer_allocator.cpp
+index 76ed1c8..a5ffb4d 100644
+--- a/src/mln/gl/buffer_allocator.cpp
++++ b/src/mln/gl/buffer_allocator.cpp
+@@ -185,7 +185,10 @@ public:
+             }
+ 
+             refs.emplace_back(bufObj, bufferIndex, bufPtr, size_);
+-            occupancyBytes += size_;
++            // Count the aligned size: that is what the allocation takes from the page.
++            // With small UBOs and a large alignment (256 on V3D) a full page otherwise
++            // looks almost empty and defragment() moves its refs around forever.
++            occupancyBytes += align(size_, allocator.sharedBufferAlignment);
+             return &refs.back();
+         }
+ 
+@@ -208,8 +211,9 @@ public:
+ #endif
+             bufObj->setOwner(nullptr);
+ 
+-            assert(occupancyBytes >= bufObj->getSize());
+-            occupancyBytes -= bufObj->getSize();
++            const auto alignedSize = align(bufObj->getSize(), allocator.sharedBufferAlignment);
++            assert(occupancyBytes >= alignedSize);
++            occupancyBytes -= alignedSize;
+         }
+ 
+         // Align a pointer on a set block size
+@@ -307,7 +311,11 @@ public:
+         // Phase two: Consolidate fragmentation
+         MBGL_CHECK_ERROR(glBindBuffer(type, buffers[recycleIndex].id));
+ 
+-        for (auto it = inFlightBuffers.begin(); it != inFlightBuffers.end();) {
++        // Only visit the buffers that were in flight when this pass started. Buffers we
++        // fill (and mark in flight) below are appended to the same list and must not be
++        // defragmented again in this pass.
++        auto remaining = inFlightBuffers.size();
++        for (auto it = inFlightBuffers.begin(); it != inFlightBuffers.end() && remaining > 0; --remaining) {
+             auto& fragBuffer = buffers[*it];
+             if (fragBuffer.occupancyBytes > FragmentedOccupancyLevel) {
+                 ++it;
